@@ -22,3 +22,4 @@ Thumbs.db
 
 # Evaluation temporary outputs (keep committed reports if desired)
 eval_results_tmp/
+latest_chart.html

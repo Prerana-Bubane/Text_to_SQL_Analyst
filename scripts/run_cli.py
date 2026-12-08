@@ -1,13 +1,17 @@
 """
-Simple CLI runner for testing the LangGraph Text-to-SQL agent live via app.stream().
+CLI runner for testing the LangGraph Text-to-SQL agent live via app.stream().
 
 Usage:
-  python scripts/run_cli.py "Which product category had the biggest revenue drop in Q3 2025?"
+  python scripts/run_cli.py "Show monthly completed revenue in 2025"
+  python scripts/run_cli.py --save-chart "Show monthly completed revenue in 2025"
   python scripts/run_cli.py   (interactive mode)
 """
 
+import argparse
 import sys
 from pathlib import Path
+
+import plotly.io as pio
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.graph import app
 
 
-def run_question(question: str) -> None:
+def run_question(question: str, save_chart: bool = False) -> None:
     print("\n" + "=" * 72)
     print(f"QUESTION: {question}")
     print("=" * 72)
@@ -26,9 +30,14 @@ def run_question(question: str) -> None:
             print(f"\n--- [Node: {node_name}] ---")
             if node_name == "schema":
                 table_count = updates["schema"].count("Table: ")
-                print(f"Discovered {table_count} tables dynamically from SQLite.")
+                print(
+                    f"Discovered {table_count} tables dynamically from SQLite "
+                    f"(max_retries={updates.get('max_retries', 2)})."
+                )
             elif node_name == "generate_sql":
-                print("Generated SQL:")
+                retry_num = updates.get("retry_count", 0)
+                label = f"Self-Correction Retry #{retry_num}" if retry_num > 0 else "Initial Attempt"
+                print(f"Generated SQL ({label}):")
                 print(updates["sql_query"])
             elif node_name == "guardrail":
                 status = "PASSED" if updates["guardrail_passed"] else "BLOCKED"
@@ -42,6 +51,10 @@ def run_question(question: str) -> None:
             elif node_name == "execute_sql":
                 if updates.get("execution_error"):
                     print(f"Execution ERROR: {updates['execution_error']}")
+                    print("  -> Feeding error back to SQL generator if retries remain...")
+                elif updates.get("suspicious_reason"):
+                    print(f"Suspicious Result: {updates['suspicious_reason']}")
+                    print("  -> Asking SQL generator to double-check filters/joins if retries remain...")
                 else:
                     cols = updates["query_columns"]
                     rows = updates["query_rows"]
@@ -52,15 +65,37 @@ def run_question(question: str) -> None:
                         print(f"  ... ({len(rows) - 10} more rows)")
             elif node_name == "answer":
                 print(updates["answer"])
+            elif node_name == "chart":
+                spec = updates["chart_spec"]
+                print(f"Chart Decision: {spec['chart_type'].upper()}")
+                print(f"Reason: {spec['reason']}")
+                if spec["chart_type"] != "none":
+                    print(
+                        f"Axes: x='{spec['x_col']}', y='{spec['y_col']}', "
+                        f"color='{spec['color_col']}', title='{spec['title']}'"
+                    )
+                    if save_chart and updates.get("chart_json"):
+                        out_path = PROJECT_ROOT / "latest_chart.html"
+                        fig = pio.from_json(updates["chart_json"])
+                        fig.write_html(out_path)
+                        print(f"Saved interactive Plotly chart to: {out_path}")
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
-        question = " ".join(sys.argv[1:])
-        run_question(question)
+    parser = argparse.ArgumentParser(description="Run the Text-to-SQL Data Analyst Agent.")
+    parser.add_argument(
+        "--save-chart",
+        action="store_true",
+        help="Save generated Plotly chart to latest_chart.html so you can open it in a browser.",
+    )
+    parser.add_argument("question", nargs="*", help="Plain-English question to ask the database.")
+    args = parser.parse_args()
+
+    if args.question:
+        run_question(" ".join(args.question), save_chart=args.save_chart)
         return
 
-    print("Text-to-SQL Analyst Agent (Step 3 - With Guardrails)")
+    print("Text-to-SQL Analyst Agent (Step 5 - Guardrails + Self-Correction + Plotly Charts)")
     print("Type a question and press Enter (or 'quit' to exit).")
     while True:
         try:
@@ -71,7 +106,7 @@ def main() -> None:
         if not question or question.lower() in {"quit", "exit", "q"}:
             print("Bye!")
             break
-        run_question(question)
+        run_question(question, save_chart=args.save_chart)
 
 
 if __name__ == "__main__":

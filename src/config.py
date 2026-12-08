@@ -26,4 +26,4 @@ def get_gemini_api_key() -> str:
 
 def get_gemini_model() -> str:
     """Return the configured Gemini model name."""
-    return os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
