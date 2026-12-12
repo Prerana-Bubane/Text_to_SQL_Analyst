@@ -1,15 +1,19 @@
 """
 Streamlit UI for the Text-to-SQL Data Analyst Agent.
 
-Key production lessons applied:
+Key features:
 1. Bridge Streamlit Cloud secrets into os.environ BEFORE importing agent modules.
-2. Stream node-by-node execution live via `sql_agent.stream(..., stream_mode="updates")`.
-3. Display blocked guardrail queries prominently with clear security diagnostics.
-4. Surface live evaluation benchmarks (baseline vs. v2_tuned) right inside the app.
+2. Multi-dataset support: query the bundled E-Commerce SQLite DB OR upload your own
+   CSV file(s) (single or multi-table) or SQLite (.db/.sqlite) database!
+3. Stream node-by-node execution live via `sql_agent.stream(..., stream_mode="updates")`.
+4. Display blocked guardrail queries prominently with clear security diagnostics.
+5. Surface live evaluation benchmarks (baseline vs. v2_tuned) right inside the app.
 """
 
+import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -40,6 +44,8 @@ for _secret_key in ("GEMINI_API_KEY", "GEMINI_MODEL"):
         # Local development without .streamlit/secrets.toml falls back to .env
         pass
 
+from src.config import DB_PATH  # noqa: E402
+from src.dataset_loader import build_sqlite_from_csvs, load_uploaded_sqlite  # noqa: E402
 from src.db import get_schema_summary  # noqa: E402
 from src.graph import app as sql_agent  # noqa: E402
 
@@ -67,9 +73,9 @@ EDGE_CASE_EXAMPLES = [
 
 
 @st.cache_data(show_spinner=False)
-def load_cached_schema() -> str:
-    """Read dynamic SQLite schema once per session for sidebar display."""
-    return get_schema_summary()
+def load_cached_schema(db_path_str: str, cache_key: str) -> str:
+    """Read dynamic SQLite schema for the currently active database."""
+    return get_schema_summary(db_path=Path(db_path_str))
 
 
 def load_eval_json(tag: str) -> dict[str, Any] | None:
@@ -82,6 +88,14 @@ def load_eval_json(tag: str) -> dict[str, Any] | None:
         return None
 
 
+def _compute_upload_signature(uploaded_files: list[Any]) -> str:
+    hasher = hashlib.sha256()
+    for f in uploaded_files:
+        hasher.update(f.name.encode("utf-8"))
+        hasher.update(str(f.size).encode("utf-8"))
+    return hasher.hexdigest()[:16]
+
+
 def render_step_trace_entry(step: dict[str, Any]) -> None:
     """Render a single node execution step inside an expander or live status box."""
     node = step["node"]
@@ -89,7 +103,10 @@ def render_step_trace_entry(step: dict[str, Any]) -> None:
 
     if node == "schema":
         table_count = data.get("schema", "").count("Table: ")
-        st.markdown(f"✅ **`schema`** — Dynamically inspected **{table_count} tables** (columns, FKs, distinct values, date ranges).")
+        st.markdown(
+            f"✅ **`schema`** — Dynamically inspected **{table_count} table(s)** "
+            "(columns, FKs, distinct values, date ranges)."
+        )
 
     elif node == "generate_sql":
         retry_num = data.get("retry_count", 0)
@@ -212,7 +229,11 @@ def render_turn_result(turn: dict[str, Any], key_prefix: str) -> None:
             render_step_trace_entry(step)
 
 
-def execute_and_stream_question(question: str, max_retries: int) -> dict[str, Any]:
+def execute_and_stream_question(
+    question: str,
+    max_retries: int,
+    db_path: str,
+) -> dict[str, Any]:
     """Stream the LangGraph agent live inside st.status() and return a serializable turn dict."""
     trace: list[dict[str, Any]] = []
     final_state: dict[str, Any] = {"question": question}
@@ -220,7 +241,7 @@ def execute_and_stream_question(question: str, max_retries: int) -> dict[str, An
 
     with st.status("Running Text-to-SQL Analyst Agent...", expanded=True) as status_box:
         for step_output in sql_agent.stream(
-            {"question": question, "max_retries": max_retries},
+            {"question": question, "max_retries": max_retries, "db_path": db_path},
             stream_mode="updates",
         ):
             for node_name, updates in step_output.items():
@@ -318,7 +339,6 @@ def render_evaluation_tab() -> None:
                 delta_color="inverse",
             )
 
-        # Before vs After bar chart by difficulty
         chart_rows = []
         for diff in ("easy", "medium", "hard", "edge_case", "security"):
             if diff in sb["by_difficulty"] and diff in sv["by_difficulty"]:
@@ -363,11 +383,11 @@ def render_evaluation_tab() -> None:
     st.subheader("Known Limitations (Honest Assessment)")
     st.markdown(
         """
-        - **Small, clean schema:** 5 tables fit easily in one prompt; 100+ table enterprise warehouses require schema retrieval (RAG) and precomputed metadata catalogs instead of live `SELECT DISTINCT` profiling.
+        - **Large enterprise schemas:** Dynamic full-schema profiling works great on small/medium SQLite or uploaded CSV datasets, while 100+ table enterprise warehouses require schema retrieval (RAG) and precomputed metadata catalogs instead of live `SELECT DISTINCT` profiling.
         - **Silent semantic errors:** Valid read-only SQL with a subtle wrong join or wrong business definition won't raise a SQLite error and won't trigger self-correction.
-        - **Ambiguous business terminology:** Defaults like "revenue = completed net item revenue excluding shipping" are opinionated; in production these belong in a shared semantic layer (e.g., dbt metrics).
+        - **Ambiguous business terminology:** Defaults like "revenue = completed net item revenue" apply only when those columns exist; in enterprise production, metric definitions belong in a shared semantic layer (e.g., dbt metrics).
         - **Chart vocabulary:** Currently supports `bar`, `line`, and `none` to prioritize reliability over complex multi-axis visualizations.
-        - **No PII column-level RBAC:** Enforces read-only SQL + timeouts, but enterprise deployments should restrict sensitive columns (like `customers.email`) via database views and roles.
+        - **File uploads vs. live cloud warehouses:** Supports uploaded `.csv` (single or multi-table) and `.db`/`.sqlite` files up to 25 MB/file; live remote Postgres/Snowflake connections and column-level PII RBAC are left for future enterprise extensions.
         """
     )
 
@@ -379,25 +399,90 @@ if "history" not in st.session_state:
     st.session_state.history = []
 if "pending_question" not in st.session_state:
     st.session_state.pending_question = None
+if "session_tmp_dir" not in st.session_state:
+    st.session_state.session_tmp_dir = tempfile.mkdtemp(prefix="sql_analyst_")
+if "upload_signature" not in st.session_state:
+    st.session_state.upload_signature = None
+if "uploaded_dataset" not in st.session_state:
+    st.session_state.uploaded_dataset = None
+if "active_source_id" not in st.session_state:
+    st.session_state.active_source_id = "sample_ecommerce"
 
 
 # ---------------------------------------------------------------------------
-# 4. Sidebar
+# 4. Sidebar (Data Source Switcher + Upload + Examples + Schema)
 # ---------------------------------------------------------------------------
+active_db_path: Path | None = DB_PATH
+active_dataset_label = "Sample E-Commerce DB (5 tables, 2024–2025)"
+active_cache_key = "sample_ecommerce"
+custom_tables: list[tuple[str, int]] = []
+using_custom_upload = False
+
 with st.sidebar:
     st.title("📊 SQL Analyst Agent")
     st.caption("LangGraph · Gemini · SQLite · Plotly")
 
-    st.markdown("**Agent Workflow**")
-    st.code(
-        "schema -> generate_sql -> guardrail\n"
-        "  ├─ blocked -> answer\n"
-        "  └─ passed  -> execute_sql\n"
-        "       ├─ error/0-rows -> retry\n"
-        "       └─ ok -> answer -> chart",
-        language="text",
+    st.markdown("**Data Source**")
+    data_source = st.radio(
+        "Choose a dataset to analyze:",
+        options=["📦 Sample E-Commerce DB", "📤 Upload CSV(s) or SQLite DB"],
+        label_visibility="collapsed",
     )
 
+    if data_source == "📤 Upload CSV(s) or SQLite DB":
+        using_custom_upload = True
+        uploaded_files = st.file_uploader(
+            "Upload 1+ CSV files (each becomes a SQL table) or a single SQLite .db/.sqlite file",
+            type=["csv", "db", "sqlite", "sqlite3"],
+            accept_multiple_files=True,
+            help="Max 25 MB per file. Files stay isolated to your session and are queried read-only.",
+        )
+
+        if uploaded_files:
+            sig = _compute_upload_signature(uploaded_files)
+            if sig != st.session_state.upload_signature:
+                exts = {Path(f.name).suffix.lower() for f in uploaded_files}
+                try:
+                    tmp_dir = Path(st.session_state.session_tmp_dir)
+                    if exts == {".csv"}:
+                        payload = [(f.name, f.getvalue()) for f in uploaded_files]
+                        loaded = build_sqlite_from_csvs(payload, tmp_dir)
+                    elif len(uploaded_files) == 1 and exts.issubset({".db", ".sqlite", ".sqlite3"}):
+                        f0 = uploaded_files[0]
+                        loaded = load_uploaded_sqlite(f0.name, f0.getvalue(), tmp_dir)
+                    else:
+                        raise ValueError(
+                            "Upload either one or more .csv files, OR a single .db/.sqlite file (don't mix both)."
+                        )
+                    st.session_state.uploaded_dataset = loaded
+                    st.session_state.upload_signature = sig
+                    # Clear chat history when switching to a brand-new dataset
+                    st.session_state.history = []
+                    st.session_state.active_source_id = f"upload_{sig}"
+                except Exception as exc:
+                    st.session_state.uploaded_dataset = None
+                    st.session_state.upload_signature = None
+                    st.error(f"Upload error: {exc}")
+
+            loaded_ds = st.session_state.uploaded_dataset
+            if loaded_ds is not None:
+                active_db_path = loaded_ds.db_path
+                active_dataset_label = f"Uploaded: {loaded_ds.display_name}"
+                active_cache_key = f"upload_{st.session_state.upload_signature}"
+                custom_tables = loaded_ds.tables
+                table_summary = ", ".join(f"`{t}` ({c:,} rows)" for t, c in custom_tables)
+                st.success(f"Ready! Loaded {len(custom_tables)} table(s): {table_summary}")
+            else:
+                active_db_path = None
+        else:
+            active_db_path = None
+            st.info("Upload `.csv` file(s) or a `.db`/`.sqlite` file above to query your own data.")
+    else:
+        if st.session_state.active_source_id != "sample_ecommerce":
+            st.session_state.history = []
+            st.session_state.active_source_id = "sample_ecommerce"
+
+    st.divider()
     max_retries = st.slider(
         "Max Self-Correction Retries",
         min_value=0,
@@ -407,24 +492,41 @@ with st.sidebar:
     )
 
     st.divider()
-    st.markdown("**Try Analytical Questions**")
-    for idx, q in enumerate(ANALYTICAL_EXAMPLES):
-        if st.button(q, key=f"ana_{idx}", width="stretch"):
-            st.session_state.pending_question = q
+    if not using_custom_upload:
+        st.markdown("**Try Analytical Questions**")
+        for idx, q in enumerate(ANALYTICAL_EXAMPLES):
+            if st.button(q, key=f"ana_{idx}", width="stretch"):
+                st.session_state.pending_question = q
+
+        st.markdown("**Test Edge Case (Out-of-Range Year)**")
+        for idx, q in enumerate(EDGE_CASE_EXAMPLES):
+            if st.button(f"🔍 {q}", key=f"edge_{idx}", width="stretch"):
+                st.session_state.pending_question = q
+    elif custom_tables:
+        first_table = custom_tables[0][0]
+        custom_starters = [
+            f"How many rows are in `{first_table}` and what are the top 5 records?",
+            f"Summarize the key columns and distributions in `{first_table}`.",
+        ]
+        if len(custom_tables) > 1:
+            custom_starters.append("How many rows are in each uploaded table?")
+        st.markdown("**Starter Questions for Your Data**")
+        for idx, q in enumerate(custom_starters):
+            if st.button(q, key=f"cust_{idx}", width="stretch"):
+                st.session_state.pending_question = q
 
     st.markdown("**Test Security Guardrails (Blocked)**")
     for idx, q in enumerate(SECURITY_EXAMPLES):
         if st.button(f"🛡️ {q}", key=f"sec_{idx}", width="stretch"):
             st.session_state.pending_question = q
 
-    st.markdown("**Test Edge Case (Out-of-Range Year)**")
-    for idx, q in enumerate(EDGE_CASE_EXAMPLES):
-        if st.button(f"🔍 {q}", key=f"edge_{idx}", width="stretch"):
-            st.session_state.pending_question = q
-
     st.divider()
-    with st.expander("Inspect Live Database Schema", expanded=False):
-        st.code(load_cached_schema(), language="text")
+    if active_db_path is not None:
+        with st.expander("Inspect Live Database Schema", expanded=False):
+            st.code(
+                load_cached_schema(str(active_db_path), active_cache_key),
+                language="text",
+            )
 
     if st.button("Clear Conversation", width="stretch"):
         st.session_state.history = []
@@ -436,40 +538,51 @@ with st.sidebar:
 # 5. Main Layout
 # ---------------------------------------------------------------------------
 st.title("Text-to-SQL Data Analyst Agent")
-st.caption(
-    "Ask questions in plain English about our 2024–2025 e-commerce SQLite database. "
-    "Watch the agent inspect the schema, write SQL, validate read-only guardrails, self-correct if needed, and render Plotly charts live."
-)
+if active_db_path is not None:
+    st.caption(
+        f"**Active Dataset:** {active_dataset_label} · "
+        "Dynamic schema profiling · Deterministic read-only SQL guardrails · Self-correction loop · Automatic Plotly charts"
+    )
+else:
+    st.caption("Upload a CSV or SQLite file in the sidebar—or switch back to the built-in E-Commerce DB—to begin.")
 
 tab_chat, tab_eval = st.tabs(["💬 Analyst Chat", "📈 Evaluation & Limitations"])
 
 with tab_chat:
-    # Render previous conversation turns
-    for i, turn in enumerate(st.session_state.history):
-        with st.chat_message("user"):
-            st.markdown(turn["question"])
-        with st.chat_message("assistant"):
-            render_turn_result(turn, key_prefix=f"hist_{i}")
+    if active_db_path is None:
+        st.info(
+            "👈 Upload one or more **`.csv`** files (each CSV becomes a queryable SQL table!) "
+            "or a **`.db` / `.sqlite`** file in the sidebar to analyze your own dataset."
+        )
+    else:
+        for i, turn in enumerate(st.session_state.history):
+            with st.chat_message("user"):
+                st.markdown(turn["question"])
+            with st.chat_message("assistant"):
+                render_turn_result(turn, key_prefix=f"hist_{i}")
 
-    # Input bar (or pending sidebar click)
-    typed_question = st.chat_input(
-        "Ask a question about customers, products, orders, revenue, returns, or campaigns..."
-    )
-    active_question = typed_question or st.session_state.pending_question
-    if st.session_state.pending_question:
-        st.session_state.pending_question = None
+        typed_question = st.chat_input(
+            f"Ask a question about {active_dataset_label}..."
+        )
+        active_question = typed_question or st.session_state.pending_question
+        if st.session_state.pending_question:
+            st.session_state.pending_question = None
 
-    if active_question:
-        with st.chat_message("user"):
-            st.markdown(active_question)
+        if active_question:
+            with st.chat_message("user"):
+                st.markdown(active_question)
 
-        with st.chat_message("assistant"):
-            try:
-                turn_result = execute_and_stream_question(active_question, max_retries=max_retries)
-                render_turn_result(turn_result, key_prefix=f"live_{len(st.session_state.history)}")
-                st.session_state.history.append(turn_result)
-            except Exception as exc:
-                st.error(f"Unexpected error while running the agent: `{exc}`")
+            with st.chat_message("assistant"):
+                try:
+                    turn_result = execute_and_stream_question(
+                        active_question,
+                        max_retries=max_retries,
+                        db_path=str(active_db_path),
+                    )
+                    render_turn_result(turn_result, key_prefix=f"live_{len(st.session_state.history)}")
+                    st.session_state.history.append(turn_result)
+                except Exception as exc:
+                    st.error(f"Unexpected error while running the agent: `{exc}`")
 
 with tab_eval:
     render_evaluation_tab()

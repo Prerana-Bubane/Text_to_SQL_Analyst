@@ -24,6 +24,7 @@ flowchart LR
 ```
 
 ### Why This Architecture Is Agentic (and Production-Minded)
+- **Bring-Your-Own-Dataset support (`src/dataset_loader.py`, `app.py`):** Query the bundled 5-table E-Commerce database *or* upload **one or more `.csv` files** (each sanitized and loaded into an isolated session SQLite table so even multi-CSV `JOIN`s work!) or an existing **`.db`/`.sqlite`** file right in the sidebar—protected by the exact same dynamic schema profiling, read-only guardrails, and timeout engine.
 - **Zero-hardcoding dynamic schema discovery (`src/db.py`):** Inspects `sqlite_master`, `PRAGMA table_info`, `PRAGMA foreign_key_list`, sample rows, low-cardinality distinct values (e.g., `orders.status = ['cancelled', 'completed', 'returned']`), and date ranges (`2024-01-01` to `2025-12-31`) at runtime.
 - **3-layer defense-in-depth guardrails (`src/guardrails.py`, `src/db.py`):**
   1. *Prompt hardening:* Treats user input as untrusted data and flags security/write requests as `UNSAFE_REQUEST`.
@@ -114,10 +115,11 @@ streamlit run app.py
 # Run a single question in the terminal with live streaming
 python scripts/run_cli.py "Which product category had the biggest revenue drop in Q3 2025 compared to Q2 2025?"
 
-# Run all 27 offline unit tests (guardrails, self-correction loop, charts)
+# Run all 31 offline unit tests (guardrails, self-correction loop, charts, custom uploads)
 python scripts/test_guardrails.py
 python scripts/test_self_correction.py
 python scripts/test_charts.py
+python scripts/test_dataset_loader.py
 
 # Verify all 26 benchmark gold SQL queries offline
 python eval/run_eval.py --verify-gold
