@@ -251,10 +251,16 @@ def compute_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def format_markdown_report(tag: str, summary: dict[str, Any], records: list[dict[str, Any]]) -> str:
+def format_markdown_report(
+    tag: str,
+    summary: dict[str, Any],
+    records: list[dict[str, Any]],
+    dataset_name: str = "benchmark_questions.json",
+) -> str:
     lines = [
         f"# Evaluation Report: `{tag}`",
         "",
+        f"- **Dataset:** `{dataset_name}`",
         f"- **Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- **Overall Accuracy:** {summary['overall_passed']}/{summary['total_questions']} ({summary['overall_accuracy_pct']}%)",
         f"- **Analytical Execution Accuracy (EX):** {summary['analytical_passed']}/{summary['analytical_total']} ({summary['execution_accuracy_pct']}%)",
@@ -336,17 +342,25 @@ def compare_runs(tag_a: str, tag_b: str) -> None:
     print(f"Regressed questions ({len(regressed)}): {regressed}")
 
 
-def run_benchmark(tag: str, limit: Optional[int] = None, delay_s: float = 0.5) -> None:
+def run_benchmark(
+    tag: str,
+    dataset_path: Path = BENCHMARK_PATH,
+    limit: Optional[int] = None,
+    delay_s: float = 0.5,
+) -> None:
     from src.graph import app
 
-    questions = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
+    questions = json.loads(dataset_path.read_text(encoding="utf-8"))
     if limit is not None:
         questions = questions[:limit]
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
 
-    print(f"\nRunning Text-to-SQL Evaluation [{tag}] on {len(questions)} questions...\n")
+    print(
+        f"\nRunning Text-to-SQL Evaluation [{tag}] on {len(questions)} questions "
+        f"({dataset_path.name})...\n"
+    )
     for idx, item in enumerate(questions, start=1):
         qid = item["id"]
         gold_rows: list[list[Any]] = []
@@ -401,10 +415,21 @@ def run_benchmark(tag: str, limit: Optional[int] = None, delay_s: float = 0.5) -
     md_path = RESULTS_DIR / f"{tag}_report.md"
 
     json_path.write_text(
-        json.dumps({"tag": tag, "summary": summary, "records": records}, indent=2),
+        json.dumps(
+            {
+                "tag": tag,
+                "dataset": dataset_path.name,
+                "summary": summary,
+                "records": records,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
-    md_path.write_text(format_markdown_report(tag, summary, records), encoding="utf-8")
+    md_path.write_text(
+        format_markdown_report(tag, summary, records, dataset_name=dataset_path.name),
+        encoding="utf-8",
+    )
 
     print("\n" + "=" * 72)
     print(f"EVALUATION SUMMARY [{tag}]")
@@ -421,8 +446,13 @@ def run_benchmark(tag: str, limit: Optional[int] = None, delay_s: float = 0.5) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate the Text-to-SQL Data Analyst Agent.")
+    parser.add_argument(
+        "--dataset",
+        default=str(BENCHMARK_PATH),
+        help="Path to benchmark JSON file (default: eval/benchmark_questions.json dev set).",
+    )
     parser.add_argument("--verify-gold", action="store_true", help="Verify all gold SQL queries offline.")
-    parser.add_argument("--tag", default="baseline", help="Tag name for saved results (e.g., baseline, v2_tuned).")
+    parser.add_argument("--tag", default="baseline", help="Tag name for saved results (e.g., baseline, v2_tuned, holdout_test).")
     parser.add_argument("--limit", type=int, default=None, help="Optionally run only the first N questions.")
     parser.add_argument("--delay", type=float, default=0.5, help="Pause between API calls (seconds).")
     parser.add_argument("--compare", nargs=2, metavar=("BEFORE_TAG", "AFTER_TAG"), help="Compare two saved eval runs.")
@@ -432,12 +462,16 @@ def main() -> None:
         compare_runs(args.compare[0], args.compare[1])
         return
 
-    questions = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
+    dataset_path = Path(args.dataset)
+    if not dataset_path.is_absolute():
+        dataset_path = PROJECT_ROOT / dataset_path
+
+    questions = json.loads(dataset_path.read_text(encoding="utf-8"))
     if args.verify_gold:
         verify_gold_queries(questions)
         return
 
-    run_benchmark(tag=args.tag, limit=args.limit, delay_s=args.delay)
+    run_benchmark(tag=args.tag, dataset_path=dataset_path, limit=args.limit, delay_s=args.delay)
 
 
 if __name__ == "__main__":

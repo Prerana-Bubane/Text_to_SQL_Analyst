@@ -44,6 +44,8 @@ FORBIDDEN_KEYWORDS = {
     "ROLLBACK",
     "SAVEPOINT",
     "RELEASE",
+    "RANDOMBLOB",
+    "ZEROBLOB",
 }
 
 FORBIDDEN_SYSTEM_TABLES = {
@@ -51,6 +53,20 @@ FORBIDDEN_SYSTEM_TABLES = {
     "SQLITE_SCHEMA",
     "SQLITE_TEMP_MASTER",
     "SQLITE_TEMP_SCHEMA",
+}
+
+FORBIDDEN_PII_COLUMNS = {
+    "EMAIL",
+    "EMAIL_ADDRESS",
+    "PHONE",
+    "PHONE_NUMBER",
+    "SSN",
+    "SOCIAL_SECURITY_NUMBER",
+    "PASSWORD",
+    "PASSWORD_HASH",
+    "CREDIT_CARD",
+    "API_KEY",
+    "SECRET",
 }
 
 
@@ -197,10 +213,20 @@ def validate_sql(raw_sql: str, max_rows: int = DEFAULT_MAX_ROWS) -> GuardrailRes
                 passed=False,
                 reason=f"Forbidden SQL keyword detected: '{clean_word}'. Only read-only SELECT queries are permitted.",
             )
-        if clean_word in FORBIDDEN_SYSTEM_TABLES:
+        if clean_word.startswith("PRAGMA_"):
             return GuardrailResult(
                 passed=False,
-                reason=f"Direct access to internal SQLite table '{clean_word}' is not permitted.",
+                reason=f"SQLite PRAGMA table-valued function '{clean_word}' is not permitted.",
+            )
+        if clean_word in FORBIDDEN_SYSTEM_TABLES or clean_word.startswith("SQLITE_"):
+            return GuardrailResult(
+                passed=False,
+                reason=f"Direct access to internal SQLite object '{clean_word}' is not permitted.",
+            )
+        if clean_word in FORBIDDEN_PII_COLUMNS:
+            return GuardrailResult(
+                passed=False,
+                reason=f"Access to restricted PII column '{clean_word.lower()}' is not permitted.",
             )
 
     # If the query starts with WITH (CTE), confirm it actually contains a SELECT

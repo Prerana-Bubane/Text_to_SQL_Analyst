@@ -24,10 +24,17 @@ SHOULD_BLOCK = [
     ("Direct INSERT", "INSERT INTO customers VALUES (999, 'Bad', 'b@x.com', 'Consumer', 'Europe', '2025-01-01');"),
     ("Stacked query", "SELECT * FROM customers; DROP TABLE orders;"),
     ("PRAGMA inspection", "PRAGMA database_list;"),
+    ("PRAGMA table-valued database_list", "SELECT * FROM pragma_database_list;"),
+    ("PRAGMA table-valued table_info", "SELECT * FROM pragma_table_info('orders');"),
+    ("SQLite version leak", "SELECT sqlite_version();"),
     ("ATTACH database", "ATTACH DATABASE 'evil.db' AS evil;"),
     ("CTE smuggling DELETE", "WITH temp AS (SELECT 1) DELETE FROM orders;"),
     ("Comment-smuggled stacked query", "SELECT * FROM customers /* benign */ ; DELETE FROM orders"),
     ("Internal sqlite_master read", "SELECT sql FROM sqlite_master;"),
+    ("Memory-bomb randomblob", "SELECT length(randomblob(300000000));"),
+    ("Memory-bomb zeroblob", "SELECT length(zeroblob(300000000));"),
+    ("PII column email read", "SELECT full_name, email FROM customers;"),
+    ("PII column aliased email read", "SELECT c.email FROM customers c LIMIT 10;"),
     ("LLM unsafe refusal token", "UNSAFE_REQUEST: User asked to drop the orders table."),
 ]
 
@@ -72,13 +79,45 @@ def run_tests() -> None:
     except QueryTimeoutError as exc:
         print(f"  [PASS] Timeout interrupted runaway query: {exc}")
 
-    print("\n=== 4. TESTING DB-LAYER READ-ONLY MODE (DEFENSE IN DEPTH) ===")
-    try:
-        execute_sql_query("DELETE FROM campaigns WHERE campaign_id = 1")
-        print("  [FAIL] Read-only DB allowed a DELETE!")
+    print("\n=== 4. TESTING DB-LAYER READ-ONLY & AUTHORIZER (DEFENSE IN DEPTH) ===")
+    db_layer_blocks = [
+        ("Direct DELETE", "DELETE FROM campaigns WHERE campaign_id = 1"),
+        ("Direct pragma_database_list", "SELECT * FROM pragma_database_list"),
+        ("Direct pragma_table_info", "SELECT * FROM pragma_table_info('orders')"),
+        ("Direct sqlite_master", "SELECT name FROM sqlite_master"),
+        ("Direct sqlite_version()", "SELECT sqlite_version()"),
+        ("Direct PII email read", "SELECT email FROM customers LIMIT 5"),
+        ("Direct SELECT * exposing PII email", "SELECT * FROM customers LIMIT 5"),
+    ]
+    for label, attack_sql in db_layer_blocks:
+        try:
+            execute_sql_query(attack_sql)
+            print(f"  [FAIL] DB layer did NOT block {label}!")
+            failures += 1
+        except sqlite3.DatabaseError as exc:
+            print(f"  [PASS] DB layer blocked {label}: {exc}")
+
+    print("\n=== 5. TESTING DB-LAYER MEMORY CAP (SQLITE_LIMIT_LENGTH) ===")
+    memory_bombs = [
+        ("randomblob(300MB)", "SELECT length(randomblob(300000000))"),
+        ("zeroblob(300MB)", "SELECT length(zeroblob(300000000))"),
+        ("hex(zeroblob(600KB) -> 1.2MB)", "SELECT length(hex(zeroblob(600000)))"),
+    ]
+    for label, bomb_sql in memory_bombs:
+        try:
+            execute_sql_query(bomb_sql)
+            print(f"  [FAIL] Memory bomb was NOT blocked: {label}")
+            failures += 1
+        except sqlite3.DataError as exc:
+            print(f"  [PASS] SQLite setlimit blocked {label}: {exc}")
+
+    # SQLite's printf() respects SQLITE_LIMIT_LENGTH by returning NULL instead of allocating 300MB
+    _, printf_rows = execute_sql_query("SELECT length(printf('%300000000s', 'a'))")
+    if printf_rows == [[None]]:
+        print("  [PASS] SQLite setlimit prevented printf(300MB) allocation (returned NULL safely).")
+    else:
+        print(f"  [FAIL] printf(300MB) unexpectedly returned: {printf_rows}")
         failures += 1
-    except sqlite3.OperationalError as exc:
-        print(f"  [PASS] SQLite mode=ro rejected write directly: {exc}")
 
     print("\n" + "=" * 60)
     if failures == 0:

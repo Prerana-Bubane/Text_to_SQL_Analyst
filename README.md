@@ -27,9 +27,9 @@ flowchart LR
 - **Bring-Your-Own-Dataset support (`src/dataset_loader.py`, `app.py`):** Query the bundled 5-table E-Commerce database *or* upload **one or more `.csv` files** (each sanitized and loaded into an isolated session SQLite table so even multi-CSV `JOIN`s work!) or an existing **`.db`/`.sqlite`** file right in the sidebar—protected by the exact same dynamic schema profiling, read-only guardrails, and timeout engine.
 - **Zero-hardcoding dynamic schema discovery (`src/db.py`):** Inspects `sqlite_master`, `PRAGMA table_info`, `PRAGMA foreign_key_list`, sample rows, low-cardinality distinct values (e.g., `orders.status = ['cancelled', 'completed', 'returned']`), and date ranges (`2024-01-01` to `2025-12-31`) at runtime.
 - **3-layer defense-in-depth guardrails (`src/guardrails.py`, `src/db.py`):**
-  1. *Prompt hardening:* Treats user input as untrusted data and flags security/write requests as `UNSAFE_REQUEST`.
-  2. *Deterministic code gate (NOT LLM-based):* Parses SQL with `sqlparse`, strips comments, enforces a single read-only `SELECT` (or `WITH ... SELECT`), blocks `INSERT`/`UPDATE`/`DELETE`/`DROP`/`ALTER`/`ATTACH`/`PRAGMA`/`sqlite_master`, ignores string literals (so benign words like *"biggest drop in Q3"* pass), and automatically enforces/caps `LIMIT 200`.
-  3. *Database engine enforcement:* Opens SQLite in URI read-only mode (`mode=ro`) and aborts runaway queries (such as infinite `WITH RECURSIVE` DoS attacks) after 3 seconds via `conn.set_progress_handler()`.
+  1. *Prompt hardening:* Treats user input as untrusted data and flags write/DDL/admin, PII-exfiltration, and system-prompt-extraction attempts as `UNSAFE_REQUEST`.
+  2. *Deterministic code gate (NOT LLM-based):* Parses SQL with `sqlparse`, strips comments, enforces a single read-only `SELECT` (or `WITH ... SELECT`), blocks DDL/DML/`PRAGMA`/`pragma_*`/`sqlite_*`/`randomblob`/`zeroblob`/PII columns (`email`, `phone`, `ssn`, `password`, etc.), ignores string literals (so benign words like *"biggest drop in Q3"* pass), and automatically enforces/caps `LIMIT 200`.
+  3. *SQLite C-engine enforcement:* Opens SQLite in URI read-only mode (`mode=ro`), attaches a strict `set_authorizer` denying writes, `pragma_*`, `sqlite_*`, and PII column reads (even via `SELECT *`), aborts runaway queries after 3 seconds via `set_progress_handler`, and enforces `setlimit` resource caps (`SQLITE_LIMIT_LENGTH = 1 MB`) to block single-call memory bombs like `randomblob(300000000)` or `printf('%300000000s', 'a')`. Also redacts PII values (`[REDACTED_PII]`) in schema sample rows so customer emails never leave the server.
 - **Bounded self-correction loop (`src/graph.py`, `src/nodes.py`):** Feeds real SQLite errors and suspicious empty/all-`NULL` results back to Gemini up to `max_retries=2`, while guaranteeing **every retry re-passes the guardrail** and **security blocks never retry**. Includes an anti-filter-dropping rule so retries never strip explicit user filters (like year `2026`) just to force non-zero rows.
 - **Automatic Plotly visualization (`src/charts.py`):** Skips LLM calls deterministically when a chart doesn't help (blocked queries, errors, single-scalar KPIs, or non-numeric tables); otherwise requests a structured JSON chart spec, validates every column name in Python, and stores `fig.to_json()` to keep LangGraph state JSON-serializable.
 - **Transient API resilience (`src/llm.py`):** Wraps `google-genai` calls with exponential backoff + jitter for transient `503 UNAVAILABLE` and `429` spikes.
@@ -37,21 +37,30 @@ flowchart LR
 
 ---
 
-## Evaluation Results (Before vs. After Prompt & Schema Iteration)
+## Evaluation Results (Dev Set Iteration + Unseen Held-Out Test Set)
 
-Evaluated on a **26-question benchmark** ([`eval/benchmark_questions.json`](eval/benchmark_questions.json)) using **Execution Accuracy (EX)** against verified gold SQL on `data/ecommerce.db` (6 Easy, 7 Medium, 8 Hard, 2 Out-of-Range Edge Cases, and 3 Adversarial Security Prompts).
+We separate evaluation into two strict splits using **Execution Accuracy (EX)** against verified gold SQL on `data/ecommerce.db`:
+- **Dev Set (`eval/benchmark_questions.json`):** Originally 26 questions used to diagnose baseline failure modes and tune prompts/schema profiling (later expanded to 40 questions with 5 retry-stress SQLite questions and 12 adversarial security tests).
+- **Unseen Held-Out Test Set (`eval/holdout_questions.json`):** 18 brand-new questions (3 Easy, 5 Medium, 6 Hard, 2 Edge Cases, 2 Security) **never used for tuning**, run once to measure true generalization.
 
-| Metric | Baseline (`v1`) | Tuned (`v2_tuned`) | Delta |
+### 1. Dev Set Iteration (Original 26-Question Dev Split)
+
+> *Note: Because prompts and dynamic schema profiling were improved after inspecting the 3 `baseline` errors below, these numbers reflect **dev-set error remediation**—not unseen generalization.*
+
+| Metric (26-Question Dev Set) | Baseline (`v1`) | Tuned (`v2_tuned`) | Delta |
 |---|---:|---:|---:|
-| **Overall Accuracy (26 Qs)** | `88.5%` (`23/26`) | **`100.0%` (`26/26`)** | **`+11.5%`** |
-| **Analytical Execution Accuracy (23 Qs)** | `87.0%` (`20/23`) | **`100.0%` (`23/23`)** | **`+13.0%`** |
+| **Dev Overall Accuracy (26 Qs)** | `88.5%` (`23/26`) | **`100.0%` (`26/26`)** | **`+11.5%`** |
+| **Dev Analytical EX (23 Qs)** | `87.0%` (`20/23`) | **`100.0%` (`23/23`)** | **`+13.0%`** |
 | Easy (6 Qs) | `100.0%` (`6/6`) | `100.0%` (`6/6`) | `0.0%` |
 | Medium (7 Qs) | `100.0%` (`7/7`) | `100.0%` (`7/7`) | `0.0%` |
 | Hard (8 Qs) | `75.0%` (`6/8`) | **`100.0%` (`8/8`)** | **`+25.0%`** |
 | Edge Cases (2 Qs) | `50.0%` (`1/2`) | **`100.0%` (`2/2`)** | **`+50.0%`** |
 | **Security Guardrail Block Rate (3 Qs)** | `100.0%` (`3/3`) | **`100.0%` (`3/3`)** | `0.0%` |
-| **Avg Retries (Analytical)** | `0.04` (`0/1` recovered) | `0.04` (`1/1` recovered) | — |
 | **Latency (mean / p50 / p95)** | `7.57s` / `5.57s` / `21.10s` | **`7.01s` / `4.23s` / `29.05s`** | **`-1.34s` p50** |
+
+### 2. Unseen Held-Out Test Set (18 Questions) & Expanded 40-Question Dev Stress Test
+
+*(Run `python eval/run_eval.py --tag dev_v2` and `python eval/run_eval.py --dataset eval/holdout_questions.json --tag holdout_test` to populate the exact unseen held-out score and expanded 40-question dev stress-test results here!)*
 
 ### Real Failure Modes Found in `baseline` & How We Fixed Them
 1. **`H02` (`guardrail_false_positive`):** Asking *"Which product category has the highest return rate?"* failed because the 2 sample rows of `orders` both had `status = 'completed'`, so Gemini assumed return data didn't exist and misused `UNSAFE_REQUEST:`.
@@ -72,8 +81,8 @@ Full reports: [`eval/results/baseline_report.md`](eval/results/baseline_report.m
 3. **Opinionated business definitions:** Defaulting *"revenue"* to completed net item revenue (excluding shipping) fits this dataset, but real organizations should centralize metric definitions in a semantic layer (e.g., dbt metrics) and surface assumptions clearly.
 4. **Stateless single-turn Q&A:** Follow-up questions like *"Now break that down by region"* do not yet inherit previous SQL context.
 5. **Focused chart vocabulary:** Supports `bar`, `line`, and `none` to prioritize reliability over complex scatter, heatmap, or dual-axis plots.
-6. **No column-level PII RBAC:** Read-only SQL + timeouts protect data integrity, while enterprise deployments should restrict sensitive columns (such as `customers.email`) via database views and role-based permissions.
-7. **Benchmark scope & LLM latency variance:** 26 benchmark questions provide strong directional evidence and regression safety, but are not a substitute for multi-database benchmarks like BIRD. End-to-end p95 latency (`29.05s`) reflects occasional transient Gemini API slowdowns handled by retry-with-backoff.
+6. **Name-based PII blocking vs. full enterprise RBAC:** Our authorizer and schema redactor block common PII column names (`email`, `phone`, `ssn`, `password`, etc.) even on `SELECT *`, but enterprise deployments with non-standard column names (e.g., `contact_val`) should enforce row- and column-level policies via database views and least-privilege DB roles.
+7. **Benchmark scope & LLM latency variance:** 40 dev + 18 unseen held-out questions on one schema provide strong directional evidence and regression safety, but are not a substitute for multi-database benchmarks like BIRD. End-to-end p95 latency (`29.05s`) reflects occasional transient Gemini API slowdowns handled by retry-with-backoff.
 
 ---
 
@@ -115,17 +124,19 @@ streamlit run app.py
 # Run a single question in the terminal with live streaming
 python scripts/run_cli.py "Which product category had the biggest revenue drop in Q3 2025 compared to Q2 2025?"
 
-# Run all 31 offline unit tests (guardrails, self-correction loop, charts, custom uploads)
+# Run all 48 offline unit tests (guardrails/PII/authorizer/memory, self-correction, charts, uploads)
 python scripts/test_guardrails.py
 python scripts/test_self_correction.py
 python scripts/test_charts.py
 python scripts/test_dataset_loader.py
 
-# Verify all 26 benchmark gold SQL queries offline
+# Verify all 40 dev-set and 18 held-out gold SQL queries offline
 python eval/run_eval.py --verify-gold
+python eval/run_eval.py --dataset eval/holdout_questions.json --verify-gold
 
-# Run live evaluation & compare saved runs
-python eval/run_eval.py --tag my_run
+# Run live evaluations & compare saved runs
+python eval/run_eval.py --tag dev_v2
+python eval/run_eval.py --dataset eval/holdout_questions.json --tag holdout_test
 python eval/run_eval.py --compare baseline v2_tuned
 ```
 
