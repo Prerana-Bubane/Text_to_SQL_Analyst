@@ -61,7 +61,30 @@ def get_schema_summary(db_path: Path = DB_PATH, sample_rows: int = 2) -> str:
                 if not_null:
                     flags.append("NOT NULL")
                 flag_str = f" [{', '.join(flags)}]" if flags else ""
-                col_lines.append(f"  - {col_name} ({col_type}){flag_str}")
+
+                # Dynamic profiling (zero hardcoding):
+                # 1) Date range for *_date columns
+                # 2) Distinct values for low-cardinality categorical TEXT columns
+                extra_hint = ""
+                col_upper = (col_type or "").upper()
+                if "TEXT" in col_upper and "date" in col_name.lower():
+                    min_val, max_val = cur.execute(
+                        f'SELECT MIN("{col_name}"), MAX("{col_name}") FROM "{table_name}"'
+                    ).fetchone()
+                    if min_val is not None and max_val is not None:
+                        extra_hint = f" | range: {min_val} to {max_val}"
+                elif "TEXT" in col_upper and not any(
+                    skip in col_name.lower() for skip in ("email", "name", "id")
+                ):
+                    distinct_rows = cur.execute(
+                        f'SELECT DISTINCT "{col_name}" FROM "{table_name}" '
+                        f'WHERE "{col_name}" IS NOT NULL ORDER BY "{col_name}" LIMIT 13'
+                    ).fetchall()
+                    if 1 <= len(distinct_rows) <= 12:
+                        vals = [r[0] for r in distinct_rows]
+                        extra_hint = f" | distinct values: {vals}"
+
+                col_lines.append(f"  - {col_name} ({col_type}){flag_str}{extra_hint}")
 
             fk_lines = [
                 f"  - {fk[3]} -> {fk[2]}.{fk[4]}"
