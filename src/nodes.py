@@ -10,6 +10,7 @@ LangGraph nodes for the Text-to-SQL pipeline (Step 5: Guardrails + Self-Correcti
 import json
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Optional
 
 from src.charts import (
@@ -18,6 +19,7 @@ from src.charts import (
     parse_chart_spec_json,
     rows_to_dataframe,
 )
+from src.config import DB_PATH
 from src.db import execute_sql_query, get_schema_summary
 from src.guardrails import validate_sql
 from src.llm import call_gemini
@@ -37,10 +39,10 @@ Security & Prompt-Injection Rules (HIGHEST PRIORITY):
 SQL & Analytics Rules:
 1. Use ONLY the tables, columns, and exact distinct string values shown in the provided schema. Never invent table or column names.
 2. Write valid SQLite syntax (use strftime('%Y', order_date) for years and SQLite date functions—never DATE_TRUNC or EXTRACT).
-3. Standard E-Commerce Metric Defaults (unless the user explicitly asks otherwise):
-   - For revenue, sales, spend, or profit questions, filter to completed orders (`status = 'completed'`) when an order status column exists, and compute net item revenue after discount (`quantity * unit_price * (1.0 - discount_pct)`), excluding shipping unless asked.
+3. Standard Analytics Metric Defaults (apply ONLY when the relevant columns exist in the schema, unless the user explicitly asks otherwise):
+   - For revenue, sales, spend, or profit questions, filter to completed orders (`status = 'completed'`) when an order status column with `'completed'` exists, and compute net item revenue after discount (`quantity * unit_price * (1.0 - discount_pct)`) when `discount_pct` exists, excluding shipping unless asked.
    - For return rate or cancellation rate questions, include all relevant order statuses (do NOT filter to only completed orders) and compute distinct returned orders divided by distinct total orders.
-   - Respect explicit date/year/region filters strictly even if they fall outside the schema's date range (returning 0 rows is correct when no matching data exists).
+   - Respect explicit date/year/region/entity filters strictly even if they fall outside the schema's date range (returning 0 rows is correct when no matching data exists).
 4. Return ONLY the raw SQL query (or `UNSAFE_REQUEST: <reason>` strictly for security violations)—no markdown fences, no commentary, no explanation.
 """
 
@@ -112,9 +114,15 @@ def _detect_suspicious_result(rows: list[list[Any]]) -> Optional[str]:
     return None
 
 
+def _resolve_db_path(state: AgentState) -> Path:
+    """Use the custom uploaded dataset DB if provided in state, else default ecommerce.db."""
+    custom_path = state.get("db_path")
+    return Path(custom_path) if custom_path else DB_PATH
+
+
 def schema_node(state: AgentState) -> dict:
-    """Inspect the SQLite database dynamically and initialize retry tracking."""
-    schema_text = get_schema_summary()
+    """Inspect the active SQLite database dynamically and initialize retry tracking."""
+    schema_text = get_schema_summary(db_path=_resolve_db_path(state))
     return {
         "schema": schema_text,
         "retry_count": 0,
@@ -249,7 +257,7 @@ def execution_node(state: AgentState) -> dict:
         }
 
     try:
-        columns, rows = execute_sql_query(sql)
+        columns, rows = execute_sql_query(sql, db_path=_resolve_db_path(state))
         suspicious = _detect_suspicious_result(rows)
         status = "suspicious" if suspicious else "success"
         detail = suspicious if suspicious else f"Returned {len(rows)} row(s)."

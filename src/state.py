@@ -24,6 +24,7 @@ class AgentState(TypedDict, total=False):
     # Input & configuration
     question: str
     max_retries: int
+    db_path: Optional[str]  # Optional override for user-uploaded SQLite/CSV datasets
 
     # Step 1: Dynamic schema discovery
     schema: str
