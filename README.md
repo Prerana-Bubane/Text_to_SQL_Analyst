@@ -138,7 +138,7 @@ python eval/run_eval.py --compare baseline v2_tuned
 3. Under **Advanced settings → Secrets**, add:
    ```toml
    GEMINI_API_KEY = "your_real_gemini_api_key"
-   GEMINI_MODEL = "gemini-2.5-flash"
+   GEMINI_MODEL = "gemini-3.5-flash-lite"
    ```
 4. Click **Deploy**! `app.py` automatically bridges `st.secrets` into `os.environ` before importing the LangGraph agent.
 
