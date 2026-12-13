@@ -4,7 +4,7 @@ An agentic, guarded Text-to-SQL analytics assistant built with **LangGraph**, **
 
 Ask questions in plain English—like *"Which product category had the biggest revenue drop in Q3 2025 compared to Q2 2025?"*—and watch the agent live-stream every step: dynamically inspecting the database schema, generating SQL, running deterministic read-only security guardrails, executing safely with a timeout, self-correcting on errors or suspicious results, explaining the findings in plain English, and rendering an interactive Plotly chart.
 
-> **Live Demo:** *(Add your Streamlit Community Cloud URL here after deploying!)*
+> **Live Demo:** *(https://texttosqlanalyst-fgln7dkfx2mio4nhi8grgx.streamlit.app/)*
 
 ---
 
